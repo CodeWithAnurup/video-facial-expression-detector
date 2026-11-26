@@ -190,10 +190,12 @@ def main() -> None:
     st.session_state.setdefault("history", [])
     st.session_state.setdefault("current", None)
     st.session_state.setdefault("last_file_id", None)
-    st.session_state.setdefault("trim_range", None)
+    st.session_state.setdefault("original_path", None)
+    st.session_state.setdefault("trimmed_path", None)
+    st.session_state.setdefault("trimmed_size_mb", None)
     st.session_state.setdefault("analysis_source", None)
-    st.session_state.setdefault("_trimmed_path", None)
-    st.session_state.setdefault("_upload_path", None)  # persistent path for the uploaded file
+    st.session_state.setdefault("trim_applied", False)
+    st.session_state.setdefault("applied_trim_range", None)
 
     st.title("🎥 Video Facial Expression Detector")
     st.caption(
@@ -215,13 +217,14 @@ def main() -> None:
     analysis_fps, ema_alpha, conf_threshold, weighted_by_area = render_sidebar()
     detector.set_conf_threshold(conf_threshold)
 
-    # Custom styling for larger upload area, easier delete button, and responsive video display
+    # Custom styling for compact upload area, easier delete button, and responsive video display
     st.markdown(
         """
         <style>
         [data-testid="stImage"] img { max-height: 65vh; width: auto; max-width: 100%; object-fit: contain; display: block; margin: 0 auto; }
         .block-container { padding-top: 2rem; }
-        [data-testid="stFileUploaderDropzone"] { min-height: 180px; padding: 2rem; }
+        [data-testid="stFileUploaderDropzone"] { min-height: 70px; padding: 0.6rem 1rem; }
+        [data-testid="stFileUploaderDropzone"] svg { display: none; }
         [data-testid="stFileUploaderDeleteBtn"] button { transform: scale(1.4); margin: 6px; }
         [data-testid="stFileUploaderFile"] { padding: 0.5rem; }
         </style>
@@ -232,69 +235,66 @@ def main() -> None:
     SOFT_LIMIT_MB = 200
 
     # Video uploader
+    st.subheader("📁 Step 1: Upload video")
     uploaded_file = st.file_uploader(
         "Upload a video file",
         type=["mp4", "mov", "avi", "mkv", "webm"],
         help="Supported formats: MP4, MOV, AVI, MKV, WEBM",
+        key="video_uploader",
     )
 
     if uploaded_file is not None:
         file_id = getattr(uploaded_file, "file_id", uploaded_file.name)
-        if file_id != st.session_state.last_file_id:
-            st.session_state.last_file_id = file_id
-            st.session_state.current = None
-            st.session_state.trim_range = None
-            st.session_state.analysis_source = None
-            # clean up previous trimmed temp file
-            old_trimmed = st.session_state.get("_trimmed_path")
+        if file_id != st.session_state.get("last_file_id"):
+            # New file uploaded: reset trim and analysis state
+            st.session_state["last_file_id"] = file_id
+            st.session_state["file_name"] = uploaded_file.name
+            st.session_state["current"] = None
+            st.session_state["trim_applied"] = False
+            st.session_state["applied_trim_range"] = None
+            st.session_state["trimmed_size_mb"] = None
+            st.session_state.pop("trim_range", None)
+            st.session_state.pop("preview_t", None)
+
+            # Clean up old temporary files
+            old_orig = st.session_state.get("original_path")
+            if old_orig and os.path.exists(old_orig):
+                try:
+                    os.remove(old_orig)
+                except OSError:
+                    pass
+            old_trimmed = st.session_state.get("trimmed_path")
             if old_trimmed and os.path.exists(old_trimmed):
                 try:
                     os.remove(old_trimmed)
                 except OSError:
                     pass
-            st.session_state["_trimmed_path"] = None
-            # clean up previous uploaded temp file
-            old_upload = st.session_state.get("_upload_path")
-            if old_upload and os.path.exists(old_upload):
-                try:
-                    os.remove(old_upload)
-                except OSError:
-                    pass
-            st.session_state["_upload_path"] = None
+            st.session_state["trimmed_path"] = None
 
-    if uploaded_file is None:
+            # Save uploaded file to disk ONCE
+            suffix = Path(uploaded_file.name).suffix.lower() or ".mp4"
+            _uf = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+            _uf.write(uploaded_file.getvalue())
+            _uf.close()
+            st.session_state["original_path"] = _uf.name
+            st.session_state["analysis_source"] = _uf.name
+
+    # If no video exists in session state, prompt user to upload
+    orig_path = st.session_state.get("original_path")
+    if not orig_path or not os.path.exists(orig_path):
         st.info("👆 Please upload a video file above to begin expression analysis.")
-        if st.session_state.current is not None:
-            render_current_result(st.session_state.current)
+        if st.session_state.get("current") is not None:
+            render_current_result(st.session_state["current"])
         return
 
-    is_over_limit = uploaded_file.size > SOFT_LIMIT_MB * 1024 * 1024
-    start_over_limit = False
-    if is_over_limit:
-        size_mb = uploaded_file.size / (1024 * 1024)
-        st.warning(
-            f"This video is {size_mb:.0f} MB. Files over {SOFT_LIMIT_MB} MB may be slow or crash on low-memory machines. "
-            "Remove it with the X, or click 'Analyse anyway'."
-        )
-        start_over_limit = st.button("Analyse anyway", type="primary")
-        if not start_over_limit and st.session_state.current is None:
-            return
-
-    # Persist uploaded file to a stable path stored in session_state (write only once per file_id)
-    suffix = Path(uploaded_file.name).suffix.lower() or ".mp4"
-    if not st.session_state.get("_upload_path") or not os.path.exists(st.session_state["_upload_path"]):
-        _uf = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
-        _uf_path = _uf.name
-        _uf.write(uploaded_file.getvalue())
-        _uf.close()
-        st.session_state["_upload_path"] = _uf_path
-    temp_video_path = st.session_state["_upload_path"]
+    # Video size in MB
+    orig_size_bytes = uploaded_file.size if uploaded_file is not None else os.path.getsize(orig_path)
+    orig_size_mb = orig_size_bytes / (1024 * 1024)
 
     try:
-
         # Inspect video metadata
         try:
-            meta = get_video_metadata(temp_video_path)
+            meta = get_video_metadata(orig_path)
         except Exception as exc:
             st.error(
                 f"❌ **Corrupted or Unsupported Video:** Failed to read video stream.\n\n"
@@ -317,38 +317,48 @@ def main() -> None:
             )
 
         # Video metadata summary pills
-        col_m1, col_m2, col_m3, col_m4 = st.columns(4)
+        col_m1, col_m2, col_m3, col_m4, col_m5 = st.columns(5)
         col_m1.metric("Duration", f"{duration_sec:.1f}s")
-        col_m2.metric("Resolution", f"{width} × {height}")
-        col_m3.metric("Video FPS", f"{fps:.1f}")
+        col_m2.metric("Size", f"{orig_size_mb:.0f} MB")
+        col_m3.metric("Resolution", f"{width} × {height}")
+        col_m4.metric("Video FPS", f"{fps:.1f}")
         est_moments = max(1, int(round(duration_sec * analysis_fps)))
-        col_m4.metric("Est. Analysed Moments", f"~{est_moments}")
+        col_m5.metric("Est. Analysed Moments", f"~{est_moments}")
 
-        # --- Trim expander ---
-        with st.expander("✂️ Trim Video (optional)", expanded=False):
-            trim_start, trim_end = st.slider(
+        # --- Step 2: Trim video (optional) ---
+        st.subheader("✂️ Step 2: Trim video (optional)")
+        st.caption("Skip trim: if untouched, the full video is used.")
+        with st.container():
+            if "trim_range" not in st.session_state or st.session_state["trim_range"] is None:
+                st.session_state["trim_range"] = (0.0, float(duration_sec))
+
+            trim_range = st.slider(
                 "Select time range (seconds)",
                 min_value=0.0,
                 max_value=float(duration_sec),
-                value=st.session_state.get("trim_range") or (0.0, float(duration_sec)),
                 step=0.1,
-                key="trim_slider",
+                key="trim_range",
             )
+            trim_start, trim_end = trim_range
             selected_len = trim_end - trim_start
             st.caption(f"Selected: **{selected_len:.1f}s** of {duration_sec:.1f}s")
 
             # Preview slider within selected range
             if selected_len >= 0.1:
+                if "preview_t" not in st.session_state or st.session_state["preview_t"] is None:
+                    st.session_state["preview_t"] = float(trim_start)
+                elif st.session_state["preview_t"] < trim_start or st.session_state["preview_t"] > trim_end:
+                    st.session_state["preview_t"] = float(trim_start)
+
                 preview_t = st.slider(
                     "Preview time",
-                    min_value=trim_start,
-                    max_value=trim_end,
-                    value=trim_start,
+                    min_value=float(trim_start),
+                    max_value=float(trim_end),
                     step=0.1,
-                    key="trim_preview_slider",
+                    key="preview_t",
                 )
                 import cv2 as _cv2
-                _cap = _cv2.VideoCapture(temp_video_path)
+                _cap = _cv2.VideoCapture(orig_path)
                 _cap.set(_cv2.CAP_PROP_POS_MSEC, preview_t * 1000)
                 _ret, _frame = _cap.read()
                 _cap.release()
@@ -357,9 +367,21 @@ def main() -> None:
                     _disp, _ = resize_frame(_frame_rgb, max_side=720)
                     st.image(_disp, channels="RGB", caption=f"Preview at {preview_t:.1f}s")
 
-            trim_disabled = selected_len < 1.0
+            trim_disabled = (trim_start >= trim_end) or (selected_len < 1.0)
             if trim_disabled:
-                st.warning("⚠️ Selected length must be at least 1 second to enable trimming.")
+                st.warning("⚠️ Selected length must be at least 1.0 second (start < end).")
+
+            # Check if trim range changed after it was applied
+            if st.session_state.get("trim_applied"):
+                applied = st.session_state.get("applied_trim_range")
+                if applied is not None and (trim_start, trim_end) != applied:
+                    st.session_state["trim_applied"] = False
+                    st.session_state["analysis_source"] = orig_path
+                    st.session_state["trimmed_size_mb"] = None
+                    st.info("Range changed, click Apply trim again")
+                elif applied is not None:
+                    trimmed_mb = st.session_state.get("trimmed_size_mb") or orig_size_mb
+                    st.success(f"Trimmed: {applied[0]:.1f}s-{applied[1]:.1f}s, {trimmed_mb:.0f} MB")
 
             is_full_range = (trim_start <= 0.0 and trim_end >= duration_sec - 0.05)
 
@@ -367,7 +389,7 @@ def main() -> None:
 
             with btn_col1:
                 apply_trim = st.button(
-                    "✂️ Apply trim & analyse",
+                    "✂️ Apply trim",
                     disabled=trim_disabled,
                     use_container_width=True,
                     key="btn_apply_trim",
@@ -387,22 +409,38 @@ def main() -> None:
                 )
 
             if reset_trim:
-                st.session_state.trim_range = None
-                st.session_state.analysis_source = None
+                st.session_state["trim_applied"] = False
+                st.session_state["applied_trim_range"] = None
+                st.session_state["trimmed_size_mb"] = None
+                old_trimmed = st.session_state.get("trimmed_path")
+                if old_trimmed and os.path.exists(old_trimmed):
+                    try:
+                        os.remove(old_trimmed)
+                    except OSError:
+                        pass
+                st.session_state["trimmed_path"] = None
+                st.session_state["analysis_source"] = orig_path
+                st.session_state["trim_range"] = (0.0, float(duration_sec))
+                st.session_state["preview_t"] = 0.0
                 st.rerun()
 
             if apply_trim and not trim_disabled:
                 if is_full_range:
-                    st.session_state.analysis_source = temp_video_path
-                    st.session_state.trim_range = None
+                    st.session_state["trimmed_path"] = None
+                    st.session_state["trimmed_size_mb"] = orig_size_mb
+                    st.session_state["analysis_source"] = orig_path
+                    st.session_state["trim_applied"] = True
+                    st.session_state["applied_trim_range"] = (0.0, float(duration_sec))
+                    st.rerun()
                 else:
-                    trimmed_suffix = Path(uploaded_file.name).suffix.lower() or ".mp4"
+                    file_name = st.session_state.get("file_name", "video.mp4")
+                    trimmed_suffix = Path(file_name).suffix.lower() or ".mp4"
                     Path("trimmed").mkdir(exist_ok=True)
                     _ts_trim = datetime.now().strftime("%Y%m%d_%H%M%S%f")
                     _trimmed_out = str(Path("trimmed") / f"_apply_{_ts_trim}{trimmed_suffix}")
                     with st.spinner("Trimming video..."):
                         try:
-                            trim_video(temp_video_path, _trimmed_out, trim_start, trim_end)
+                            trim_video(orig_path, _trimmed_out, trim_start, trim_end)
                             # validate output
                             import cv2 as _cv2v
                             _ok = (
@@ -412,36 +450,46 @@ def main() -> None:
                             )
                             if not _ok:
                                 st.error("❌ Trim produced an invalid file. Using original video.")
-                                st.session_state.analysis_source = temp_video_path
-                                st.session_state.trim_range = None
+                                st.session_state["trimmed_path"] = None
+                                st.session_state["trimmed_size_mb"] = None
+                                st.session_state["analysis_source"] = orig_path
+                                st.session_state["trim_applied"] = False
+                                st.session_state["applied_trim_range"] = None
                             else:
-                                # clean up previous trimmed file
-                                _old = st.session_state.get("_trimmed_path")
-                                if _old and _old != temp_video_path and os.path.exists(_old):
+                                _old = st.session_state.get("trimmed_path")
+                                if _old and _old != _trimmed_out and os.path.exists(_old):
                                     try:
                                         os.remove(_old)
                                     except OSError:
                                         pass
-                                st.session_state["_trimmed_path"] = _trimmed_out
-                                st.session_state.analysis_source = _trimmed_out
-                                st.session_state.trim_range = (trim_start, trim_end)
-                                st.success(f"Trimmed to {trim_start:.1f}s – {trim_end:.1f}s. Click 'Start Video Analysis' below.")
+                                _trim_size_mb = os.path.getsize(_trimmed_out) / (1024 * 1024)
+                                st.session_state["trimmed_path"] = _trimmed_out
+                                st.session_state["trimmed_size_mb"] = _trim_size_mb
+                                st.session_state["analysis_source"] = _trimmed_out
+                                st.session_state["trim_applied"] = True
+                                st.session_state["applied_trim_range"] = (trim_start, trim_end)
+                                st.rerun()
                         except Exception as _trim_exc:
                             st.error(f"❌ Trim failed: {_trim_exc}")
-                            st.session_state.analysis_source = temp_video_path
+                            st.session_state["trimmed_path"] = None
+                            st.session_state["trimmed_size_mb"] = None
+                            st.session_state["analysis_source"] = orig_path
+                            st.session_state["trim_applied"] = False
+                            st.session_state["applied_trim_range"] = None
 
             if save_trim and not trim_disabled:
-                trimmed_suffix = Path(uploaded_file.name).suffix.lower() or ".mp4"
+                file_name = st.session_state.get("file_name", "video.mp4")
+                trimmed_suffix = Path(file_name).suffix.lower() or ".mp4"
                 _tf2 = tempfile.NamedTemporaryFile(delete=False, suffix=trimmed_suffix)
                 _save_out = _tf2.name
                 _tf2.close()
                 with st.spinner("Trimming for download..."):
                     try:
-                        trim_video(temp_video_path, _save_out, trim_start, trim_end)
+                        trim_video(orig_path, _save_out, trim_start, trim_end)
                         with open(_save_out, "rb") as _fh:
                             _trim_bytes = _fh.read()
                         _ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                        _dl_name = f"{Path(uploaded_file.name).stem}_trimmed_{_ts}.mp4"
+                        _dl_name = f"{Path(file_name).stem}_trimmed_{_ts}.mp4"
                         st.download_button(
                             label="⬇️ Download trimmed video",
                             data=_trim_bytes,
@@ -449,7 +497,6 @@ def main() -> None:
                             mime="video/mp4",
                             key=f"dl_trim_{_ts}",
                         )
-                        # Save local copy
                         Path("trimmed").mkdir(exist_ok=True)
                         _local_copy = str(Path("trimmed") / _dl_name)
                         Path(_save_out).replace(_local_copy)
@@ -459,18 +506,39 @@ def main() -> None:
 
         # Set analysis_source to original if no trim applied yet
         if not st.session_state.get("analysis_source"):
-            st.session_state.analysis_source = temp_video_path
+            st.session_state["analysis_source"] = orig_path
 
-        st.markdown("---")
+        # --- Step 3: Analyse ---
+        st.subheader("🚀 Step 3: Analyse")
 
-        # Start button
-        if is_over_limit:
-            start_button = start_over_limit
+        # Compute current_size_mb = trimmed_size_mb if a trim was applied, else the original size
+        if st.session_state.get("trim_applied") and st.session_state.get("trimmed_size_mb") is not None:
+            current_size_mb = st.session_state["trimmed_size_mb"]
         else:
-            start_button = st.button("🚀 Start Video Analysis", type="primary", use_container_width=True)
+            current_size_mb = orig_size_mb
 
-        if not start_button and st.session_state.current is None:
-            st.info("Click **Start Video Analysis** above to process the video.")
+        if st.session_state.get("trim_applied") and st.session_state.get("applied_trim_range"):
+            t_s, t_e = st.session_state["applied_trim_range"]
+            st.caption(f"Source: trimmed {t_s:.1f}s-{t_e:.1f}s ({current_size_mb:.0f} MB)")
+        else:
+            st.caption(f"Source: full video ({duration_sec:.1f}s, {current_size_mb:.0f} MB)")
+
+        is_over_limit = current_size_mb > SOFT_LIMIT_MB
+        if is_over_limit:
+            st.warning(
+                f"The video to analyse is {current_size_mb:.0f} MB. Files over 200 MB may be slow or crash on low-memory machines. Trim it shorter, or proceed anyway."
+            )
+
+        btn_label = "Proceed anyway" if is_over_limit else "Proceed to analysis"
+        start_button = st.button(
+            btn_label,
+            type="primary",
+            use_container_width=True,
+            disabled=trim_disabled,
+        )
+
+        if not start_button and st.session_state.get("current") is None:
+            st.info("Click **Proceed to analysis** above to process the video.")
             return
 
         if start_button:
@@ -517,21 +585,16 @@ def main() -> None:
                 _cap.release()
                 return False
 
-            _src = st.session_state.get("analysis_source")
+            _src = st.session_state.get("analysis_source") or orig_path
             print(f"[DEBUG] analysis_source={_src!r}  exists={os.path.exists(_src) if _src else False}")
             if not _validate_path(_src):
-                print(f"[DEBUG] analysis_source invalid, falling back to upload path")
-                _src = temp_video_path
+                print(f"[DEBUG] analysis_source invalid, falling back to original_path")
+                _src = orig_path
                 if not _validate_path(_src):
-                    # Last resort: re-save from upload buffer
-                    print("[DEBUG] upload path also invalid — re-saving from buffer")
-                    _rf = tempfile.NamedTemporaryFile(delete=False, suffix=Path(uploaded_file.name).suffix.lower() or ".mp4")
-                    _rf.write(uploaded_file.getvalue())
-                    _rf.close()
-                    _src = _rf.name
-                    st.session_state["_upload_path"] = _src
-                st.session_state.analysis_source = _src
-                st.session_state.trim_range = None
+                    print("[DEBUG] original_path also invalid")
+                    st.error("❌ Video file is missing or invalid. Please re-upload.")
+                    return
+                st.session_state["analysis_source"] = _src
 
             for result in analyze_video(
                 video_path=_src,
@@ -635,12 +698,15 @@ def main() -> None:
             avg_happy = float(face_moments["happy_pct_raw"].mean()) if not face_moments.empty else None
             max_faces = int(df_final["face_count"].max()) if not df_final.empty else 0
 
+            file_name = st.session_state.get("file_name", "video.mp4")
+            if st.session_state.get("trim_applied") and st.session_state.get("applied_trim_range"):
+                t_s, t_e = st.session_state["applied_trim_range"]
+                hist_name = f"{file_name} (trimmed {t_s:.1f}s-{t_e:.1f}s)"
+            else:
+                hist_name = file_name
+
             current_dict = {
-                "name": (
-                    f"{uploaded_file.name} (trimmed {st.session_state.trim_range[0]:.1f}s-{st.session_state.trim_range[1]:.1f}s)"
-                    if st.session_state.get("trim_range")
-                    else uploaded_file.name
-                ),
+                "name": hist_name,
                 "time": datetime.now().strftime("%d %b %Y, %H:%M"),
                 "avg_happy": avg_happy,
                 "max_faces": max_faces,
@@ -655,10 +721,9 @@ def main() -> None:
             render_current_result(st.session_state.current)
 
     finally:
-        # Do NOT delete temp_video_path or _trimmed_path here.
+        # Do NOT delete original_path or trimmed_path here.
         # They must survive across Streamlit reruns so analysis_source stays valid.
-        # Deletion happens only when a NEW video is uploaded (file_id changes) — see the
-        # new-upload detection block above.
+        # Deletion happens only when a NEW video is uploaded (file_id changes).
         pass
 
 
