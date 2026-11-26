@@ -1,0 +1,35 @@
+# Models (large binary files — downloaded at first run)
+models/
+
+# Trimmed video outputs
+trimmed/
+
+# Test video clips
+test_videos/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Streamlit cache
+.streamlit/secrets.toml
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temp files
+*.tmp
+*.bak
