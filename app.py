@@ -5,6 +5,7 @@ Happy / Not-Happy emotional proportions, and streaming live analysis.
 Architected to integrate Phase 2 multi-emotion breakdowns without rewrites.
 """
 
+import base64
 import os
 import tempfile
 import time
@@ -12,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, Tuple
 
+import cv2
 import pandas as pd
 import streamlit as st
 
@@ -678,12 +680,20 @@ def main() -> None:
                 # Downscale for display only (longest side <= 720 px)
                 display_frame, _ = resize_frame(result.annotated_frame_rgb, max_side=720)
 
-                # Update live video preview
-                video_placeholder.image(
-                    display_frame,
-                    channels="RGB",
-                    caption=f"Timestamp: {result.timestamp_sec:.2f}s | Frame {result.frame_idx}",
-                )
+                # Update live video preview via base64 data URI (bypasses Streamlit Cloud /media/ reverse-proxy 404)
+                ok_live, buf_live = cv2.imencode(".jpg", cv2.cvtColor(display_frame, cv2.COLOR_RGB2BGR))
+                if ok_live and buf_live is not None:
+                    live_b64 = base64.b64encode(buf_live.tobytes()).decode("utf-8")
+                    video_placeholder.image(
+                        f"data:image/jpeg;base64,{live_b64}",
+                        caption=f"Timestamp: {result.timestamp_sec:.2f}s | Frame {result.frame_idx}",
+                    )
+                else:
+                    video_placeholder.image(
+                        display_frame,
+                        channels="RGB",
+                        caption=f"Timestamp: {result.timestamp_sec:.2f}s | Frame {result.frame_idx}",
+                    )
 
                 # Update live metrics
                 if result.face_count > 0 and result.happy_pct_smooth is not None:
