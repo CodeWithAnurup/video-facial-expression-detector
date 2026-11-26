@@ -186,6 +186,58 @@ def render_current_result(current: dict) -> None:
         st.dataframe(df, use_container_width=True)
 
 
+@st.cache_data(show_spinner=False)
+def extract_preview_frame(video_path: str, t_sec: float, fps: float, total_frames: int) -> Tuple[Optional[bytes], Optional[str]]:
+    """Extract a single frame at t_sec as JPEG bytes, cached by (video_path, round(t_sec, 1))."""
+    import subprocess
+    import cv2
+
+    if not os.path.exists(video_path):
+        return None, "Video file not found on disk."
+
+    fps_val = fps if (fps and fps > 0) else 25.0
+    total = max(1, int(total_frames))
+    frame_idx = max(0, min(int(t_sec * fps_val), total - 1))
+
+    # 1. Try OpenCV seeking by frame number
+    try:
+        cap = cv2.VideoCapture(video_path)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+        ret, frame = cap.read()
+        cap.release()
+        if ret and frame is not None and getattr(frame, "size", 0) > 0:
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            disp, _ = resize_frame(frame_rgb, max_side=720)
+            ok, buf = cv2.imencode(".jpg", cv2.cvtColor(disp, cv2.COLOR_RGB2BGR))
+            if ok and buf is not None and len(buf) > 0:
+                return buf.tobytes(), None
+    except Exception:
+        pass
+
+    # 2. Fall back to ffmpeg pipe
+    try:
+        import imageio_ffmpeg
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        cmd = [
+            ffmpeg_exe,
+            "-ss", str(round(t_sec, 3)),
+            "-i", video_path,
+            "-frames:v", "1",
+            "-vf", "scale=-2:'min(720,ih)'",
+            "-f", "image2pipe",
+            "-vcodec", "mjpeg",
+            "-"
+        ]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+        if proc.returncode == 0 and len(proc.stdout) > 0:
+            return proc.stdout, None
+        err = proc.stderr.decode("utf-8", errors="ignore")[-200:]
+    except Exception as exc:
+        err = str(exc)
+
+    return None, f"Seek failed ({err if 'err' in locals() else 'unknown error'})"
+
+
 def main() -> None:
     st.session_state.setdefault("history", [])
     st.session_state.setdefault("current", None)
@@ -357,15 +409,24 @@ def main() -> None:
                     step=0.1,
                     key="preview_t",
                 )
-                import cv2 as _cv2
-                _cap = _cv2.VideoCapture(orig_path)
-                _cap.set(_cv2.CAP_PROP_POS_MSEC, preview_t * 1000)
-                _ret, _frame = _cap.read()
-                _cap.release()
-                if _ret and _frame is not None:
-                    _frame_rgb = _cv2.cvtColor(_frame, _cv2.COLOR_BGR2RGB)
-                    _disp, _ = resize_frame(_frame_rgb, max_side=720)
-                    st.image(_disp, channels="RGB", caption=f"Preview at {preview_t:.1f}s")
+                # Ensure original_path exists on disk; re-save from uploaded_file if purged
+                if not os.path.exists(orig_path) and uploaded_file is not None:
+                    try:
+                        with open(orig_path, "wb") as _rf:
+                            _rf.write(uploaded_file.getvalue())
+                    except OSError:
+                        pass
+
+                img_bytes, err_reason = extract_preview_frame(
+                    orig_path,
+                    round(preview_t, 1),
+                    fps,
+                    total_frames,
+                )
+                if img_bytes is not None:
+                    st.image(img_bytes, caption=f"Preview at {preview_t:.1f}s")
+                else:
+                    st.warning(f"Preview unavailable: {err_reason}")
 
             trim_disabled = (trim_start >= trim_end) or (selected_len < 1.0)
             if trim_disabled:
