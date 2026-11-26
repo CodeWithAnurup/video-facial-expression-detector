@@ -187,8 +187,9 @@ def render_current_result(current: dict) -> None:
 
 
 @st.cache_data(show_spinner=False)
-def extract_preview_frame(video_path: str, t_sec: float, fps: float, total_frames: int) -> Tuple[Optional[bytes], Optional[str]]:
-    """Extract a single frame at t_sec as JPEG bytes, cached by (video_path, round(t_sec, 1))."""
+def extract_preview_frame(video_path: str, t_sec: float, fps: float, total_frames: int) -> Tuple[Optional[str], Optional[str]]:
+    """Extract a single frame at t_sec as a base64 data URI, cached by (video_path, round(t_sec, 1))."""
+    import base64
     import subprocess
     import cv2
 
@@ -204,13 +205,19 @@ def extract_preview_frame(video_path: str, t_sec: float, fps: float, total_frame
         cap = cv2.VideoCapture(video_path)
         cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
         ret, frame = cap.read()
+        if not ret or frame is None:
+            cap.set(cv2.CAP_PROP_POS_MSEC, t_sec * 1000.0)
+            ret, frame = cap.read()
+        if not ret or frame is None:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ret, frame = cap.read()
         cap.release()
         if ret and frame is not None and getattr(frame, "size", 0) > 0:
-            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            disp, _ = resize_frame(frame_rgb, max_side=720)
-            ok, buf = cv2.imencode(".jpg", cv2.cvtColor(disp, cv2.COLOR_RGB2BGR))
+            disp, _ = resize_frame(frame, max_side=720)
+            ok, buf = cv2.imencode(".jpg", disp)
             if ok and buf is not None and len(buf) > 0:
-                return buf.tobytes(), None
+                b64 = base64.b64encode(buf.tobytes()).decode("utf-8")
+                return f"data:image/jpeg;base64,{b64}", None
     except Exception:
         pass
 
@@ -230,7 +237,8 @@ def extract_preview_frame(video_path: str, t_sec: float, fps: float, total_frame
         ]
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
         if proc.returncode == 0 and len(proc.stdout) > 0:
-            return proc.stdout, None
+            b64 = base64.b64encode(proc.stdout).decode("utf-8")
+            return f"data:image/jpeg;base64,{b64}", None
         err = proc.stderr.decode("utf-8", errors="ignore")[-200:]
     except Exception as exc:
         err = str(exc)
@@ -417,14 +425,14 @@ def main() -> None:
                     except OSError:
                         pass
 
-                img_bytes, err_reason = extract_preview_frame(
+                data_url, err_reason = extract_preview_frame(
                     orig_path,
                     round(preview_t, 1),
                     fps,
                     total_frames,
                 )
-                if img_bytes is not None:
-                    st.image(img_bytes, caption=f"Preview at {preview_t:.1f}s")
+                if data_url is not None:
+                    st.image(data_url, caption=f"Preview at {preview_t:.1f}s")
                 else:
                     st.warning(f"Preview unavailable: {err_reason}")
 
